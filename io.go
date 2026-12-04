@@ -2,102 +2,45 @@ package ion
 
 import (
 	"errors"
-	"io"
 	"reflect"
 	"sync"
 )
 
 type (
-	Reader[T any] interface {
-		io.Closer
-		Read(Context, []T) (int, error)
-	}
-	Writer[T any] interface {
-		Write(Context, ...T) error
-	}
+	// Reader reads domain values for one operation.
+	Reader[T any] interface{ Read(Context) ([]T, error) }
+	// Writer ...
+	Writer[T any] interface{ Write(Context, ...T) error }
 )
+
+// Readers is the package-wide registry of reader factories.
+var Readers = readers{}
 
 type readers struct{ registry sync.Map }
 
-var Readers = readers{}
-
-func (r *readers) Use[T any](fn func(Context) (Reader[T], error)) *readers {
-	if fn == nil {
+// Use registers a factory for reads of T using queries of type Q.
+// It panics if the factory is nil or a reader for the T and Q pair is already registered.
+func (r *readers) Use[T, Q any](factory func(Q) Reader[T]) *readers {
+	if factory == nil {
 		panic("ion.Readers.Use: nil factory")
 	}
-	key := key{result: reflect.TypeFor[T]()}
-	if _, loaded := r.registry.LoadOrStore(key, fn); loaded {
-		panic("ion.Readers.Use: reader already registered for " + key.result.String())
+	k := key{result: reflect.TypeFor[T](), query: reflect.TypeFor[Q]()}
+	if _, loaded := r.registry.LoadOrStore(k, factory); loaded {
+		panic("ion.Readers.Use: reader already registered for " + k.result.String() + " with " + k.query.String())
 	}
 	return r
 }
 
-func (r *readers) UseQuery[Q, T any](fn func(Context, Q) (Reader[T], error)) *readers {
-	if fn == nil {
-		panic("ion.Readers.UseQuery: nil factory")
-	}
-	key := key{result: reflect.TypeFor[T](), query: reflect.TypeFor[Q]()}
-	if _, loaded := r.registry.LoadOrStore(key, fn); loaded {
-		panic("ion.Readers.UseQuery: reader already registered for " + key.result.String() + " with " + key.query.String())
-	}
-	return r
-}
-
-func (r *readers) All[T any](ctx Context) ([]T, error) {
-	k := key{result: reflect.TypeFor[T]()}
-	v, ok := r.registry.Load(k)
-	if !ok {
-		return nil, errors.New("ion.Readers.All: reader not registered")
-	}
-	fn, err := v.(func(Context) (Reader[T], error))(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return r.read(ctx, fn)
-}
-
-func (r *readers) Query[T, Q any](ctx Context, q Q) ([]T, error) {
+// Read creates a reader for T using q and returns all values it reads.
+func (r *readers) Read[T, Q any](ctx Context, q Q) ([]T, error) {
 	k := key{result: reflect.TypeFor[T](), query: reflect.TypeFor[Q]()}
 	v, ok := r.registry.Load(k)
 	if !ok {
-		return nil, errors.New("ion.Readers.AllQuery: reader not registered")
+		return nil, errors.New("ion.Readers.Read: reader not registered")
 	}
-	fn, err := v.(func(Context, Q) (Reader[T], error))(ctx, q)
-	if err != nil {
-		return nil, err
-	}
-	return r.read(ctx, fn)
-}
-
-func (r *readers) read[T any](ctx Context, reader Reader[T]) (v []T, err error) {
-	defer func() {
-		if failed := reader.Close(); err == nil {
-			err = failed
-		}
-	}()
-
-	buffer := make([]T, 128)
-	for {
-		n, failed := reader.Read(ctx, buffer)
-		if n < 0 || n > len(buffer) {
-			return nil, errors.New("ion: reader returned invalid count")
-		}
-		v = append(v, buffer[:n]...)
-		if errors.Is(failed, io.EOF) {
-			return v, nil
-		}
-		if failed != nil {
-			return nil, failed
-		}
-		if n == 0 {
-			return nil, io.ErrNoProgress
-		}
-	}
+	return v.(func(Q) Reader[T])(q).Read(ctx)
 }
 
 func UseWriter[T any](w Writer[T]) {}
 
-type key struct {
-	result reflect.Type
-	query  reflect.Type
-}
+type key struct{ result, query reflect.Type }
