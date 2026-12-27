@@ -77,7 +77,8 @@ func APIFromURL(url string, args ...any) (*API, error) {
 	}
 	u, err := ParseURL(url, "scheme", "host")
 	if err != nil {
-		return nil, Errorf("%s invalid format", url)
+		// url may carry credentials, so only the parse error is reported
+		return nil, Errorf("api: %w", err)
 	}
 	d := API{
 		URL:     u,

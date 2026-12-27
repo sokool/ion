@@ -70,117 +70,42 @@ func (s SQL[T]) Write(c Context, tt ...T) error {
 	return nil
 }
 
-func (s SQL[T]) Read[P any](ctx Context, params P) ([]T, error) {
-	if InUnitTests() {
-		return []T{}, nil
-	}
-	executor, err := s.connection(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var tt []T
-	err = s.read(ctx, executor, params, func(t T) error { tt = append(tt, t); return nil })
-	return tt, err
+// Reader binds params to the SQL statement and returns a reader for its results.
+func (s SQL[T]) Reader[Q any](query Q) Reader[T] {
+	return &sqlReader[T, Q]{s, query}
+}
+
+// Read executes the SQL statement and returns all matching values.
+func (s SQL[T]) Read[Q any](ctx Context, query Q) ([]T, error) {
+	return s.Reader(query).Read(ctx)
 }
 
 func (s SQL[T]) String() string {
 	return string(s)
 }
 
-func (s SQL[T]) Stream[P any](ctx Context, params P) <-chan T {
-	ch := make(chan T)
-	if InUnitTests() {
-		close(ch)
-		return ch
-	}
-	if ctx == nil {
-		panic("ion.SQL.Stream: nil context")
-	}
-	to := func(value T) error {
-		select {
-		case ch <- value:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	go func() {
-		executor, err := s.connection(ctx)
-		if err == nil {
-			err = s.read(ctx, executor, params, to)
-		}
-		if err != nil {
-			log_.Errorf("%s", err)
-		}
-		close(ch)
-	}()
-	return ch
-}
-
-func (s SQL[T]) Each[P any](ctx Context, params P) Iterator[T, error] {
+func (s SQL[T]) Each[Q any](ctx Context, query Q) Iterator[T, error] {
 	if InUnitTests() {
 		return func(func(T, error) bool) {}
 	}
 	return func(fn func(T, error) bool) {
-		tt, err := s.Read(ctx, params)
+		t, err := s.Reader(query).Read(ctx)
 		if err != nil {
 			var t T
 			fn(t, err)
+			return
 		}
-		for i := range tt {
-			if !fn(tt[i], nil) {
+		for i := range t {
+			if !fn(t[i], nil) {
 				return
 			}
 		}
 	}
 }
 
-func (s SQL[T]) read[P any](c Context, e sqlExecutor, params P, to func(T) error) error {
-	if c == nil {
-		return ErrSQL.New("context is nil")
-	}
-	if e == nil {
-		return ErrSQL.New("query executor is nil")
-	}
-	dialect, err := RDBMS.dialect(e)
-	if err != nil {
-		return err
-	}
-	n := time.Now()
-	query, pms, err := s.query(params, dialect)
-	if err != nil {
-		return err
-	}
-	rows, err := e.QueryContext(c, query, pms...)
-	if err != nil {
-		return ErrSQL.Wrap(err)
-	}
-	defer rows.Close()
-	var i int
-	for rows.Next() {
-		var scn scanner[T]
-		if err := rows.Scan(&scn); err != nil {
-			return ErrSQL.Wrap(err)
-		}
-		if err := to(scn.T); err != nil {
-			return ErrSQL.Wrap(err)
-		}
-		i++
-	}
-	if err := rows.Err(); err != nil {
-		return ErrSQL.Wrap(err)
-	}
-	m := time.Since(n).String()
-	var t T
-	x := NewReflect(t).Name()
-	log_.Trace(4).Debugf(x+": found %d in time of %s %v", i, m, params)
-	Metrics.Percentile("sql_read_in_seconds{name=%q}", time.Since(n).Seconds(), x)
-	return nil
-}
-
 func (s SQL[T]) connection(ctx Context) (sqlExecutor, error) {
 	if ctx == nil {
-		return nil, ErrSQL.New("context is nil")
+		return nil, fmt.Errorf("context is nil")
 	}
 	if tx, ok := ctx.Value(sqlTransactionCtxKey).(*SQLTX); ok {
 		return s.transaction(ctx, tx)
@@ -201,7 +126,7 @@ func (s SQL[T]) connection(ctx Context) (sqlExecutor, error) {
 			name = name[:end]
 		}
 		if name == "" {
-			return nil, ErrSQLQuery.New("connection name is empty")
+			return nil, fmt.Errorf("connection name is empty")
 		}
 		db, err = RDBMS.Connection(ctx, name)
 	}
@@ -252,13 +177,13 @@ func (s SQL[T]) transaction(ctx Context, tx *SQLTX) (sqlExecutor, error) {
 // use numbered placeholders and reuse them for repeated variables.
 //
 // Parameters:
-//   - params: Any object containing values for query parameters
+//   - q: Any object containing values for query parameters
 //
 // Returns:
 //   - string: Processed SQL query with placeholders for the selected dialect
 //   - []any: Slice of parameter values corresponding to placeholders
 //   - error: Error if query processing fails
-func (s SQL[T]) query[P any](params P, dialect string) (string, []any, error) {
+func (s SQL[T]) query[Q any](q Q, dialect string) (string, []any, error) {
 	in := string(s)
 	if in == "" {
 		return in, nil, nil
@@ -284,7 +209,7 @@ func (s SQL[T]) query[P any](params P, dialect string) (string, []any, error) {
 	var (
 		sb     strings.Builder
 		as     []any
-		r      = NewReflect(params)
+		r      = NewReflect(q)
 		values = make(map[string]any)
 		mv     = make(map[string]int) // name -> 1-based index
 		p0     = 0
@@ -567,4 +492,56 @@ func (w valuer) Value() (driver.Value, error) {
 	default:
 		return fmt.Sprint(v), nil
 	}
+}
+
+type sqlReader[T, Q any] struct {
+	sql    SQL[T]
+	params Q
+}
+
+func (r *sqlReader[T, Q]) Read(ctx Context) (values []T, err error) {
+	if InUnitTests() {
+		return []T{}, nil
+	}
+	connection, err := r.sql.connection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dialect, err := RDBMS.dialect(connection)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	query, params, err := r.sql.query(r.params, dialect)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := connection.QueryContext(ctx, query, params...)
+	if err != nil {
+		return nil, ErrSQL.Wrap(err)
+	}
+	defer func() {
+		if failed := rows.Close(); err == nil && failed != nil {
+			err = ErrSQL.Wrap(failed)
+		}
+	}()
+
+	var count int
+	for rows.Next() {
+		var scanned scanner[T]
+		if err := rows.Scan(&scanned); err != nil {
+			return nil, ErrSQL.Wrap(err)
+		}
+		values = append(values, scanned.T)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, ErrSQL.Wrap(err)
+	}
+	elapsed := time.Since(start)
+	var value T
+	name := NewReflect(value).Name()
+	log_.Trace(4).Debugf(name+": found %d in time of %s %v", count, elapsed, r.params)
+	Metrics.Percentile("sql_read_in_seconds{name=%q}", elapsed.Seconds(), name)
+	return values, nil
 }

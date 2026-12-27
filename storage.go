@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -97,36 +98,37 @@ func Set[T any](ctx context.Context, key string, value T, ttl ...time.Duration) 
 	return s
 }
 
-type memory map[string][]byte
+// memory is the default Store, safe for concurrent use. It ignores ttl.
+type memory struct{ values sync.Map }
 
-func (s memory) Delete(ctx context.Context, key string) error {
-	delete(s, key)
+func (s *memory) Delete(ctx context.Context, key string) error {
+	s.values.Delete(key)
 	return nil
 }
 
-func (s memory) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
-	s[key] = value
+func (s *memory) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	s.values.Store(key, value)
 	return nil
 }
 
-func (s memory) Get(ctx context.Context, key string) ([]byte, error) {
-	v, ok := s[key]
+func (s *memory) Get(ctx context.Context, key string) ([]byte, error) {
+	v, ok := s.values.Load(key)
 	if !ok {
 		return nil, nil
 	}
-	return v, nil
+	return v.([]byte), nil
 }
 
-func (s memory) Keys(pattern string) ([]string, error) {
+func (s *memory) Keys(pattern string) ([]string, error) {
 	var keys []string
-	for k := range s {
-		if strings.HasPrefix(k, pattern) {
-			keys = append(keys, k)
+	for k := range s.values.Range {
+		if key := k.(string); strings.HasPrefix(key, pattern) {
+			keys = append(keys, key)
 		}
 	}
 	return keys, nil
 }
 
-func (s memory) Disable(ctx context.Context) context.Context {
+func (s *memory) Disable(ctx context.Context) context.Context {
 	return ctx
 }
