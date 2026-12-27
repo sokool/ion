@@ -1,7 +1,8 @@
 # ion
 
 A Go toolkit for common backend tasks: HTTP clients, JSON, SQL, caching, background jobs,
-logging, metrics, pub/sub, and LLM integrations. All features live in the `ion` package.
+logging, metrics, pub/sub, and LLM integrations. The toolkit lives in the `ion` package,
+language models in `ion/llm`.
 
 ## Installation
 
@@ -63,7 +64,7 @@ error handlers. Set a context deadline explicitly; the HTTP client has no defaul
 | Metrics | `NewMetrics`, global `Metrics`, Prometheus-compatible HTTP handler |
 | Messaging | `Topic[T]`, `NewTopic`, `PubSub`, `UsePubSub` |
 | Coordination | `Locker`, `UseLocker`, `Limiter`, `UseLimiter` |
-| LLMs | `LLM`, `Prompt`, `LLMChat`, `NewTool`, `NewToolMD` |
+| LLMs | package `llm`: `Agent`, `Chat`, `Tools`, `Vendors`, `Completer` |
 | Other helpers | `URL`, `Text`, `Errorf`, `UUID`, `Reflect`, `Cast` |
 
 ## JSON
@@ -201,28 +202,58 @@ and so on. Use `RDBMS.SQLWrapVars` to change the marker delimiters.
 
 ## LLM integrations
 
-`LLM` supports ChatGPT-compatible and Gemini APIs. `Prompt` adds templating, while
-`LLMChat` maintains conversations. Tools can be defined from typed Go functions or
-Markdown descriptions.
+Package `llm` addresses every model as `vendor/model`. Import the adapters you need; each
+one registers its vendor when its URL variable is set.
 
-Configure `CHATGPT_URL` for ChatGPT-compatible requests, or `GEMINI_URL` for models
-whose names start with `gemini`. For example:
+| Vendor | Package | Variable | Example URL |
+| --- | --- | --- | --- |
+| `openai` | `llm/openai` | `OPENAI_URL` | `https://bearer:KEY@api.openai.com` |
+| `anthropic` | `llm/anthropic` | `ANTHROPIC_URL` | `https://x-api-key:KEY@api.anthropic.com` |
+| `google` | `llm/google` | `GEMINI_URL` | `https://x-goog-api-key:KEY@generativelanguage.googleapis.com` |
+| `xai` | `llm/xai` | `XAI_URL` | `https://bearer:KEY@api.x.ai` |
+| `opencode` | `llm/opencode` | `OPENCODE_URL` | `https://bearer:KEY@opencode.ai/inference` |
 
-```sh
-export CHATGPT_URL='https://bearer:YOUR_API_KEY@api.openai.com'
-```
+`llm/xai` and `llm/opencode` reuse the other adapters, so importing them also registers
+those vendors whose variables are set.
 
 ```go
-llm := ion.LLM{
-	Model:       "gpt-4.1-mini",
-	Instruction: "Answer briefly and precisely.",
+import (
+	"github.com/sokool/ion"
+	"github.com/sokool/ion/llm"
+	_ "github.com/sokool/ion/llm/openai"
+)
+
+type City struct {
+	Name string `json:"name" jsonschema_description:"city name"`
 }
-answer, err := llm.Read("What is a Go interface?")
-if err != nil {
-	return err
+
+type Forecast struct {
+	Celsius int `json:"celsius"`
 }
-fmt.Println(answer)
+
+var tools llm.Tools
+tools.Use("weather", "Current weather", func(ctx ion.Context, c City) (Forecast, error) {
+	return Forecast{Celsius: 4}, nil
+})
+
+agent := llm.Agent{Model: "openai/gpt-5.2", Instruction: "Answer briefly.", Tools: &tools}
+
+answer, err := agent.Ask[string](ctx, "What is the weather in Gdansk?") // text
+forecast, err := agent.Ask[Forecast](ctx, "And in Sopot?")             // structured
+reply, err := agent.Chat("user-42").Ask[string](ctx, "Thanks!")         // remembered
 ```
+
+- Tool arguments and structured answers follow the `json` tags of the struct. Fields are
+  required unless tagged `omitempty`; `jsonschema_description` and `jsonschema:"enum=a"`
+  describe them further. An error returned by a tool is reported to the model.
+- `Agent.Steps` limits model calls per question (10 by default). `Agent.Cache` reuses
+  replies to identical prompts. `Agent.Options` adds vendor specific request fields.
+- `Chat` keeps its history in `ion.Cache` and saves it after every tool round. Register a
+  persistent `Store` with `UseStore` to keep it across restarts.
+- Errors match `llm.ErrTruncated`, `llm.ErrRefused` and `llm.ErrSteps` with `errors.Is`.
+- Token counts are exposed as the `llm_tokens` metric.
+- Another service speaking one of these APIs can be added under its own name, for example
+  `llm.Vendors.Use("proxy", openai.NewCompleter(ion.MustAPI("PROXY_URL")))`.
 
 ## Runtime configuration
 
@@ -232,7 +263,7 @@ fmt.Println(answer)
 | `ION_ENVIRONMENT` | `production` or `demo` makes `InProduction()` return true. |
 | `WEBSITE` | Base string prepended by `Website(path, args...)`. |
 | `POSTGRES_URL`, `MYSQL_URL` | Default SQL connection URLs. |
-| `CHATGPT_URL`, `GEMINI_URL` | LLM API connection settings. |
+| `OPENAI_URL`, `ANTHROPIC_URL`, `GEMINI_URL`, `XAI_URL`, `OPENCODE_URL` | LLM API connection settings. |
 
 `NewAPI("SERVICE_URL")` reads any application-defined environment variable containing
 an API URL. API URLs can include options such as `Cache=5m`, `Name=Service`, and
