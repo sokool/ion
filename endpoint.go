@@ -76,8 +76,13 @@ func APIEndpoint(d *API, path string, args ...any) Endpoint[Meta, JSON] {
 	return e
 }
 
+// Name sets the tag the calls are logged under, after that of the API when it
+// has a name.
 func (e Endpoint[REQ, RES]) Name(n string, args ...any) Endpoint[REQ, RES] {
-	e.name = fmt.Sprintf(e.domain.Name+":"+n, args...)
+	if e.domain.Name != "" {
+		n = e.domain.Name + ":" + n
+	}
+	e.name = fmt.Sprintf(n, args...)
 	return e
 }
 
@@ -267,7 +272,7 @@ func (e Endpoint[REQ, RES]) execute(in REQ) (RES, error) {
 		mu.Lock()
 		defer mu.Unlock()
 	}
-	msg := fmt.Sprintf(tag+" %s:%s", e.method, e.path)
+	msg := fmt.Sprintf(tag+": %s:%s", e.method, e.path)
 	code := ""
 	if b = e.domain.get(cx, key, e.cache); b == nil {
 		if err = e.wait(cx); err != nil {
